@@ -34,7 +34,8 @@ class Studio(app: Application) : AndroidViewModel(app) {
     var error by mutableStateOf<String?>(null)
     var name by mutableStateOf("")
         private set
-    private var source = ""
+    var source by mutableStateOf("")
+        private set
     var lyrics by mutableStateOf("")
         private set
     var cues by mutableStateOf(emptyList<Cue>())
@@ -63,8 +64,19 @@ class Studio(app: Application) : AndroidViewModel(app) {
     private var loopEnd = 0L
     private var loopSeekPending = false
     private var delayedTextSave: Job? = null
-    private var previous: Pair<List<Cue>, Int>? by mutableStateOf(null)
-    val canUndo get() = previous != null
+    private val undoStack = mutableStateListOf<Pair<List<Cue>, Int>>()
+    private val redoStack = mutableStateListOf<Pair<List<Cue>, Int>>()
+    val canUndo get() = undoStack.isNotEmpty()
+    val canRedo get() = redoStack.isNotEmpty()
+    var compensation by mutableIntStateOf(preferences.getInt("compensation", 0))
+        private set
+    var pointA by mutableStateOf<Long?>(null)
+        private set
+
+    private fun clearHistory() {
+        undoStack.clear()
+        redoStack.clear()
+    }
 
     init {
         loadDrafts()
@@ -128,7 +140,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
                 lyrics = ""
                 cues = emptyList()
                 selected = 0
-                previous = null
+                clearHistory()
                 stopLoop()
                 prepare(0)
                 save()
@@ -150,7 +162,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
         lyrics = record.lyrics
         cues = record.cues
         selected = record.selected.coerceIn(0, cues.lastIndex.coerceAtLeast(0))
-        previous = null
+        clearHistory()
         stopLoop()
         prepare(record.position)
     }
@@ -226,7 +238,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
         lyrics = ""
         cues = emptyList()
         selected = 0
-        previous = null
+        clearHistory()
         duration = 0
         ready = false
         audioUnavailable = false
@@ -253,7 +265,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
             records[newSource] = record
             source = newSource
             name = newName
-            previous = null
+            clearHistory()
             stopLoop()
             prepare(position)
             if (oldSource.isNotEmpty() && oldSource != newSource) {
@@ -291,7 +303,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
     fun start() {
         cues = parseLyrics(lyrics)
         selected = 0
-        previous = null
+        clearHistory()
         save()
     }
 
@@ -299,11 +311,14 @@ class Studio(app: Application) : AndroidViewModel(app) {
         lyrics = import.cues.joinToString("\n") { it.text }
         cues = import.cues
         selected = 0
-        previous = null
+        clearHistory()
         save()
     }
 
-    private fun rememberUndo() { previous = cues.toList() to selected }
+    private fun rememberUndo() {
+        undoStack.add(cues to selected)
+        redoStack.clear()
+    }
 
     fun select(index: Int) {
         if (index !in cues.indices) return
@@ -312,13 +327,15 @@ class Studio(app: Application) : AndroidViewModel(app) {
         save()
     }
 
-    fun mark() {
-        if (!player.isPlaying || selected !in cues.indices) return
+    fun mark(): Boolean {
+        val position = player.currentPosition
+        if (!player.isPlaying || selected !in cues.indices) return false
         rememberUndo()
-        replace(selected, cues[selected].copy(time = player.currentPosition))
+        replace(selected, cues[selected].copy(time = (position + compensation).coerceIn(0, duration)))
         stopLoop()
         selected = (selected + 1).coerceAtMost(cues.lastIndex)
         save()
+        return true
     }
 
     private fun replace(index: Int, cue: Cue) {
@@ -354,21 +371,77 @@ class Studio(app: Application) : AndroidViewModel(app) {
     }
 
     fun undo() {
-        val snapshot = previous ?: return
-        cues = snapshot.first
-        selected = snapshot.second.coerceIn(0, cues.lastIndex.coerceAtLeast(0))
+        val restored = undoStack.lastOrNull() ?: return
+        val time = restored.first.getOrNull(restored.second)?.time
+            ?: cues.getOrNull(restored.second)?.time
+        restoreEdit(undoStack, redoStack)
+        time?.let {
+            seek(it)
+            save()
+        }
+    }
+    fun redo() = restoreEdit(redoStack, undoStack)
+
+    private fun restoreEdit(from: MutableList<Pair<List<Cue>, Int>>, to: MutableList<Pair<List<Cue>, Int>>) {
+        if (from.isEmpty()) return
+        to.add(cues to selected)
+        val (lines, index) = from.removeAt(from.lastIndex)
+        stopLoop()
+        cues = lines
+        selected = index
         lyrics = cues.joinToString("\n") { it.text }
-        previous = null
         save()
     }
 
-    fun nudge(delta: Long) {
-        val cue = cues.getOrNull(selected) ?: return
-        val time = cue.time ?: return
+    fun setTime(index: Int, time: Long) {
+        if (time !in 0..duration || index !in cues.indices || cues[index].time == time) return
         rememberUndo()
-        replace(selected, cue.copy(time = (time + delta).coerceIn(0, duration)))
-        if (loopEnabled && !updateLoopBounds(selected)) stopLoop()
+        stopLoop()
+        replace(index, cues[index].copy(time = time))
         save()
+    }
+
+    fun shiftTimes(delta: Long) {
+        val shifted = shiftLyrics(cues, delta, duration)
+        if (shifted == null) {
+            error = "The offset would move a timestamp outside the song."
+            return
+        }
+        if (shifted == cues) return
+        rememberUndo()
+        stopLoop()
+        cues = shifted
+        save()
+    }
+
+    fun setReactionOffset(value: Int) {
+        compensation = value
+        preferences.edit().putInt("compensation", value).apply()
+    }
+
+    fun seek(position: Long) {
+        if (loopEnabled) stopLoop()
+        player.seekTo(position.coerceIn(0, duration))
+    }
+
+    fun setLoopStart() {
+        stopLoop()
+        pointA = player.currentPosition
+    }
+
+    fun setLoopEnd() {
+        val start = pointA ?: return
+        val end = player.currentPosition
+        if (end <= start) {
+            error = "Choose an end after the loop start."
+            return
+        }
+        loopStart = start
+        loopEnd = end
+        loopSeekPending = false
+        loopEnabled = true
+        player.seekTo(start)
+        player.play()
     }
 
     fun changeSpeed(value: Float) {
@@ -407,6 +480,7 @@ class Studio(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopLoop() {
+        pointA = null
         loopEnabled = false
         loopSeekPending = false
     }

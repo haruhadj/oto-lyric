@@ -90,3 +90,14 @@ fun parseLrc(content: String, filename: String): LrcImport {
     require(firstInvalid(cues) == -1) { "Some timestamps are too close together for LRC export precision." }
     return LrcImport(cues, filename, offset, ignoredMetadata)
 }
+
+fun shiftLyrics(cues: List<Cue>, delta: Long, duration: Long): List<Cue>? = cues.map { cue ->
+    val time = cue.time ?: return@map cue
+    if (delta < -time || delta > duration - time) return null
+    cue.copy(time = time + delta)
+}
+
+fun renderSong(cues: List<Cue>, title: String, artist: String): String {
+    fun metadata(value: String) = value.replace(Regex("[\\r\\n\\]]+"), " ").trim()
+    return "[ti:${metadata(title)}]\n[ar:${metadata(artist)}]\n" + renderLyrics(cues)
+}

@@ -40,33 +40,35 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Mint = Color(0xff4be2b4)
-private val Ink = Color(0xff111714)
-private val Panel = Color(0xff1a211e)
-private val Quiet = Color(0xffaab7b1)
+private val Mint = Color(0xffafc1ff)
+private val Ink = Color(0xff0e1015)
+private val Panel = Color(0xff191c25)
+private val Quiet = Color(0xffa1a8b9)
 
-private enum class Destination { Studio, Library, Settings }
+private enum class Destination { Home, Studio, Library, Settings }
 
 class MainActivity : ComponentActivity() {
     private val studio by lazy { ViewModelProvider(this)[Studio::class.java] }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = android.graphics.Color.rgb(17, 23, 20)
-        window.navigationBarColor = android.graphics.Color.rgb(17, 23, 20)
+        window.statusBarColor = android.graphics.Color.rgb(14, 16, 21)
+        window.navigationBarColor = android.graphics.Color.rgb(14, 16, 21)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
                     primary = Mint,
                     onPrimary = Ink,
-                    primaryContainer = Color(0xff244c3e),
-                    onPrimaryContainer = Color(0xffb8ffe2),
-                    secondary = Color(0xffc2d2c9),
+                    primaryContainer = Color(0xff303950),
+                    onPrimaryContainer = Color(0xffe2e7ff),
+                    secondary = Color(0xff86c6aa),
                     background = Ink,
                     surface = Panel,
-                    surfaceVariant = Color(0xff28312c),
+                    onSurface = Color(0xfff4f4f5),
+                    onBackground = Color(0xfff4f4f5),
+                    surfaceVariant = Color(0xff272b37),
                     onSurfaceVariant = Quiet,
-                    outline = Color(0xff3a4740)
+                    outline = Color(0xff51586a)
                 ),
                 typography = Typography()
             ) { OtoLyric(studio) }
@@ -86,7 +88,7 @@ private fun OtoLyric(studio: Studio) {
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
     var preview by rememberSaveable { mutableStateOf(false) }
-    var destination by rememberSaveable { mutableStateOf(Destination.Studio) }
+    var destination by rememberSaveable { mutableStateOf(Destination.Home) }
     var confirmNew by rememberSaveable { mutableStateOf(false) }
     var pendingImport by remember { mutableStateOf<LrcImport?>(null) }
     var importing by remember { mutableStateOf(false) }
@@ -130,17 +132,74 @@ private fun OtoLyric(studio: Studio) {
             importing = false
         }
     }
+    var pendingExport by rememberSaveable { mutableStateOf<List<String>?>(null) }
+    var chooseAudioFolder by rememberSaveable { mutableStateOf(false) }
+    var requestAllFiles by rememberSaveable { mutableStateOf(false) }
+
+    fun prepareExport(request: ExportRequest) {
+        busy = true
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { request.existing(context) } }
+                .onSuccess { existing ->
+                    busy = false
+                    if (existing == null) saveFile(request, null) else replacement = request to existing
+                }
+                .onFailure { busy = false; studio.error = "Could not access the audio folder." }
+        }
+    }
+
+    fun continueExport(allowPermissionPrompt: Boolean) {
+        val pending = pendingExport ?: return
+        val audio = Uri.parse(pending[0])
+        val request = ExportRequest(Uri.EMPTY, pending[1], pending[2])
+        busy = true
+        scope.launch {
+            val (local, granted) = withContext(Dispatchers.IO) {
+                runCatching { localAudioFolder(context, audio) }.getOrNull() to grantedAudioFolder(context, audio)
+            }
+            busy = false
+            when {
+                local != null && android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager() &&
+                    java.io.File(requireNotNull(local.path)).let { it.isDirectory && it.canWrite() } -> {
+                    pendingExport = null
+                    prepareExport(request.copy(folder = local))
+                }
+                granted != null -> {
+                    pendingExport = null
+                    prepareExport(request.copy(folder = granted))
+                }
+                local != null && allowPermissionPrompt && android.os.Build.VERSION.SDK_INT >= 30 &&
+                    !android.os.Environment.isExternalStorageManager() -> requestAllFiles = true
+                else -> chooseAudioFolder = true
+            }
+        }
+    }
+
+    val storageAccess = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        continueExport(allowPermissionPrompt = false)
+    }
+
     val pickFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null && studio.cues.isNotEmpty() && firstInvalid(studio.cues) == -1) {
-            val request = ExportRequest(uri, lyricFilename(studio.name), renderLyrics(studio.cues))
+        val pending = pendingExport
+        pendingExport = null
+        if (uri != null && pending != null) {
             busy = true
             scope.launch {
-                runCatching { withContext(Dispatchers.IO) { request.existing(context) } }
-                    .onSuccess { existing ->
-                        busy = false
-                        if (existing == null) saveFile(request, null) else replacement = request to existing
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        require(isAudioParent(context, uri, Uri.parse(pending[0]))) {
+                            "Select the folder that directly contains the audio file."
+                        }
+                        context.contentResolver.takePersistableUriPermission(uri,
+                            android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
                     }
-                    .onFailure { busy = false; studio.error = "Could not access that folder." }
+                }.onSuccess {
+                    busy = false
+                    prepareExport(ExportRequest(uri, pending[1], pending[2]))
+                }.onFailure {
+                    busy = false
+                    studio.error = it.message ?: "Could not access the audio folder."
+                }
             }
         }
     }
@@ -149,21 +208,35 @@ private fun OtoLyric(studio: Studio) {
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
-            if (destination == Destination.Studio && studio.cues.isNotEmpty()) {
+            if (destination == Destination.Studio && studio.cues.isNotEmpty() && !studio.audioUnavailable) {
                 SyncDock(studio, preview, busy, onExport = {
                     val invalid = firstInvalid(studio.cues)
                     if (invalid >= 0) {
                         studio.player.pause()
                         preview = false
                         studio.select(invalid)
-                        studio.error = "Line ${invalid + 1} still needs a timestamp."
-                    } else if (!busy) pickFolder.launch(null)
+                        studio.error = "Line ${invalid + 1} needs a timestamp later than the preceding line."
+                    } else if (!busy) {
+                        val audio = Uri.parse(studio.source)
+                        val request = ExportRequest(Uri.EMPTY, lyricFilename(studio.name), renderSong(studio.cues,
+                            studio.player.mediaMetadata.title?.toString()?.takeIf { it.isNotBlank() }
+                                ?: lyricFilename(studio.name).removeSuffix(".lrc"),
+                            studio.player.mediaMetadata.artist?.toString()?.takeIf { it.isNotBlank() } ?: "Unknown Artist"))
+                        pendingExport = listOf(audio.toString(), request.filename, request.lyrics)
+                        continueExport(allowPermissionPrompt = true)
+                    }
                 })
             } else AppNavigation(destination) { destination = it }
         }
     ) { insets ->
         Column(Modifier.fillMaxSize().padding(insets).imePadding()) {
-            Header(studio.name, destination,
+            if (destination == Destination.Studio && studio.cues.isNotEmpty() && !studio.audioUnavailable) {
+                EditorHeader(studio, preview, onPreview = { studio.stopLoop(); preview = !preview },
+                    onHome = { studio.player.pause(); studio.stopLoop(); destination = Destination.Home },
+                    onLibrary = { studio.player.pause(); destination = Destination.Library }, onSettings = { studio.player.pause(); destination = Destination.Settings },
+                    onImport = { studio.player.pause(); studio.stopLoop(); preview = false; pickLrc.launch(arrayOf("text/*", "application/octet-stream")) },
+                    onNewSong = { confirmNew = true })
+            } else Header(studio.name, destination,
                 onNewSong = { confirmNew = true },
                 onImportLrc = {
                     studio.player.pause()
@@ -174,6 +247,10 @@ private fun OtoLyric(studio: Studio) {
                 onLibrary = { destination = Destination.Library },
                 onSettings = { destination = Destination.Settings })
             when (destination) {
+                Destination.Home -> Home(studio,
+                    onChooseSong = { pickSong.launch(arrayOf("audio/*")) },
+                    onResume = { source -> studio.resumeDraft(source); destination = Destination.Studio },
+                    onDrafts = { destination = Destination.Library })
                 Destination.Studio -> when {
                     studio.name.isEmpty() -> Welcome { pickSong.launch(arrayOf("audio/*")) }
                     studio.audioUnavailable -> MissingAudio { relinking = true; pickSong.launch(arrayOf("audio/*")) }
@@ -182,7 +259,7 @@ private fun OtoLyric(studio: Studio) {
                         studio.stopLoop()
                         pickLrc.launch(arrayOf("text/*", "application/octet-stream"))
                     }, importing = importing)
-                    else -> SyncStudio(studio, preview, onPreview = { preview = it })
+                    else -> key(studio.source) { SyncStudio(studio, preview) }
                 }
                 Destination.Library -> Library(studio,
                     onResume = { source -> studio.resumeDraft(source); destination = Destination.Studio },
@@ -193,8 +270,38 @@ private fun OtoLyric(studio: Studio) {
         }
     }
 
-    BackHandler(enabled = destination != Destination.Studio) { destination = Destination.Studio }
+    BackHandler(enabled = destination != Destination.Home) {
+        if (destination == Destination.Studio && preview) preview = false
+        else {
+            studio.player.pause()
+            studio.stopLoop()
+            destination = Destination.Home
+        }
+    }
 
+    if (requestAllFiles) Confirm(
+        title = "Allow file access",
+        message = "Allow access to manage files so Oto-Lyric can save LRC files next to your audio without choosing each folder.",
+        action = "Open settings",
+        confirm = {
+            requestAllFiles = false
+            val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"))
+            runCatching { storageAccess.launch(intent) }
+                .onFailure { continueExport(allowPermissionPrompt = false) }
+        },
+        cancel = { requestAllFiles = false; continueExport(allowPermissionPrompt = false) }
+    )
+    if (chooseAudioFolder) Confirm(
+        title = "Choose the audio folder",
+        message = "To save the LRC beside your audio, select the folder containing ${studio.name} and allow access.",
+        action = "Choose folder",
+        confirm = {
+            chooseAudioFolder = false
+            pickFolder.launch(pendingExport?.firstOrNull()?.let { audioFolderHint(context, Uri.parse(it)) })
+        },
+        cancel = { chooseAudioFolder = false; pendingExport = null }
+    )
     if (confirmNew) Confirm(
         title = "Start a new song?",
         message = "Your current draft will be saved so you can return to it later.",
@@ -253,6 +360,7 @@ private fun Header(
             Column {
                 Text("oto lyric", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Text(when (destination) {
+                    Destination.Home -> "HOME"
                     Destination.Studio -> if (song.isNotEmpty()) "SYNC STUDIO" else "LYRIC TIMING STUDIO"
                     Destination.Library -> "YOUR DRAFT"
                     Destination.Settings -> "PREFERENCES"
@@ -283,6 +391,7 @@ private fun AppNavigation(selected: Destination, onSelect: (Destination) -> Unit
                 icon = { NavigationMark(destination, selected == destination) },
                 label = {
                     Text(when (destination) {
+                        Destination.Home -> "Home"
                         Destination.Studio -> "Studio"
                         Destination.Library -> "Drafts"
                         Destination.Settings -> "Settings"
@@ -300,6 +409,17 @@ private fun NavigationMark(destination: Destination, selected: Boolean) {
     Canvas(Modifier.size(22.dp)) {
         val stroke = 1.8.dp.toPx()
         when (destination) {
+            Destination.Home -> {
+                val path = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(size.width * .1f, size.height * .46f)
+                    lineTo(size.width * .5f, size.height * .12f)
+                    lineTo(size.width * .9f, size.height * .46f)
+                    lineTo(size.width * .9f, size.height * .88f)
+                    lineTo(size.width * .1f, size.height * .88f)
+                    close()
+                }
+                drawPath(path, tint, style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+            }
             Destination.Studio -> {
                 val heights = listOf(.35f, .68f, .45f, .9f, .55f, .3f, .7f)
                 heights.forEachIndexed { index, height ->
@@ -325,6 +445,39 @@ private fun NavigationMark(destination: Destination, selected: Boolean) {
                     drawLine(tint,
                         androidx.compose.ui.geometry.Offset(center.x + kotlin.math.cos(angle).toFloat() * inner, center.y + kotlin.math.sin(angle).toFloat() * inner),
                         androidx.compose.ui.geometry.Offset(center.x + kotlin.math.cos(angle).toFloat() * outer, center.y + kotlin.math.sin(angle).toFloat() * outer), stroke, cap = androidx.compose.ui.graphics.StrokeCap.Round)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Home(studio: Studio, onChooseSong: () -> Unit, onResume: (String) -> Unit, onDrafts: () -> Unit) {
+    val recent = studio.drafts.firstOrNull()
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Your lyrics, in time.", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text("Choose a song and sync each line as you listen.", color = Quiet)
+        }
+        Button(onClick = onChooseSong, modifier = Modifier.fillMaxWidth().heightIn(min = 60.dp),
+            shape = RoundedCornerShape(16.dp)) { Text("Choose a song", style = MaterialTheme.typography.titleMedium) }
+        if (recent != null) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Continue syncing", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                TextButton(onClick = onDrafts) { Text("All drafts") }
+            }
+            Surface(color = Panel, shape = RoundedCornerShape(20.dp)) {
+                Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    SongPanel(recent.name, if (recent.total == 0) "Add lyrics to get started" else "${recent.completed} of ${recent.total} lines timed")
+                    if (recent.total > 0) LinearProgressIndicator(
+                        progress = { recent.completed.toFloat() / recent.total }, modifier = Modifier.fillMaxWidth())
+                    OutlinedButton(onClick = { onResume(recent.source) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                        Text("Resume draft")
+                    }
                 }
             }
         }
@@ -387,6 +540,10 @@ private fun Settings(studio: Studio) {
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+        var configure by remember { mutableStateOf(false) }
+        TextButton(onClick = { configure = true }) { Text("Reaction compensation · ${studio.compensation} ms") }
+        if (configure) OffsetDialog("Reaction compensation", studio.compensation.toString(), true,
+            onApply = { studio.setReactionOffset(it); configure = false }, onDismiss = { configure = false })
         Text("Make the sync controls work the way you like.", color = Quiet)
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Default playback speed", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
@@ -440,6 +597,17 @@ private fun Welcome(onPick: () -> Unit) {
 @Composable
 private fun LyricsSetup(studio: Studio, onImportLrc: () -> Unit, importing: Boolean) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pickText = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) scope.launch {
+            runCatching { withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("Could not read lyrics.")
+            } }.onSuccess { studio.editSetupText(listOf(studio.lyrics, it).filter(String::isNotBlank).joinToString("\n")) }
+                .onFailure { studio.error = "Could not import text." }
+        }
+    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -467,6 +635,7 @@ private fun LyricsSetup(studio: Studio, onImportLrc: () -> Unit, importing: Bool
             enabled = !importing,
             modifier = Modifier.fillMaxWidth().height(50.dp), shape = RoundedCornerShape(16.dp)
         ) { Text(if (importing) "Reading LRC…" else "Import existing LRC") }
+        OutlinedButton(onClick = { pickText.launch(arrayOf("text/*")) }) { Text("Import plain text") }
         if (studio.canUndo) TextButton(onClick = studio::undo, modifier = Modifier.fillMaxWidth()) {
             Text("Undo delete")
         }
@@ -509,120 +678,7 @@ private fun SongPanel(name: String, length: String) {
 }
 
 @Composable
-private fun SyncStudio(studio: Studio, preview: Boolean, onPreview: (Boolean) -> Unit) {
-    var position by remember { mutableLongStateOf(studio.player.currentPosition) }
-    var scrub by remember { mutableStateOf<Float?>(null) }
-    var editingText by remember { mutableStateOf(false) }
-    var insertingText by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
-    var lyricText by remember { mutableStateOf("") }
-    val list = rememberLazyListState()
-    val active = studio.cues.indexOfLast { it.time?.let { time -> time <= position } == true }
-
-    LaunchedEffect(studio.player) {
-        while (true) {
-            position = studio.player.currentPosition
-            delay(60)
-        }
-    }
-    LaunchedEffect(preview, active) { if (preview && active >= 0) list.animateScrollToItem(active) }
-    LaunchedEffect(preview, studio.selected) { if (!preview) list.animateScrollToItem(studio.selected.coerceIn(0, studio.cues.lastIndex)) }
-
-    Column(Modifier.fillMaxSize()) {
-        Column(Modifier.weight(1f)) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(studio.name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = CircleShape) {
-                    Text("${studio.cues.count { it.time != null }} / ${studio.cues.size} synced",
-                        Modifier.padding(horizontal = 12.dp, vertical = 7.dp), style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            if (!preview) {
-                val cue = studio.cues[studio.selected]
-                val next = studio.cues.getOrNull(studio.selected + 1)
-                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
-                    Text(if (cue.time == null) "UP NEXT" else "ADJUST TIMING",
-                        style = MaterialTheme.typography.labelSmall, color = Mint, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(6.dp))
-                    Text(cue.text, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
-                    if (next != null) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("Next · ${next.text}", color = Quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AssistChip(onClick = studio::replay, enabled = cue.time != null,
-                        label = { Text("Replay lead-in") })
-                    AssistChip(onClick = studio::toggleLoop, enabled = cue.time != null && studio.ready,
-                        label = { Text(if (studio.loopEnabled) "Stop loop" else "Loop line") })
-                    AssistChip(onClick = { studio.nudge(-50) }, enabled = cue.time != null,
-                        label = { Text("−0.05s") })
-                    AssistChip(onClick = { studio.nudge(50) }, enabled = cue.time != null,
-                        label = { Text("+0.05s") })
-                }
-                FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    TextButton(onClick = { studio.player.pause(); lyricText = cue.text; editingText = true }) { Text("Edit lyric") }
-                    TextButton(onClick = { studio.player.pause(); lyricText = ""; insertingText = true }) { Text("Insert line after") }
-                    TextButton(onClick = { studio.player.pause(); studio.stopLoop(); confirmDelete = true }) {
-                        Text("Delete line", color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            } else {
-                Text("Live lyrics", Modifier.padding(start = 20.dp, top = 10.dp, bottom = 4.dp),
-                    style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            }
-            LazyColumn(
-                state = list,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                itemsIndexed(studio.cues) { index, cue ->
-                    val highlighted = index == if (preview) active else studio.selected
-                    Surface(
-                        onClick = { studio.player.pause(); studio.stopLoop(); studio.select(index); onPreview(false) },
-                        color = if (highlighted) Color(0xff203b30) else Color.Transparent,
-                        shape = RoundedCornerShape(14.dp)
-                    ) {
-                        Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Text(cue.time?.let(::timestamp) ?: "— —",
-                                Modifier.width(58.dp), style = MaterialTheme.typography.labelMedium,
-                                color = if (highlighted) Mint else Quiet)
-                            Text(cue.text, Modifier.weight(1f), color = if (highlighted) Color.White else Quiet,
-                                fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal)
-                        }
-                    }
-                }
-            }
-        }
-        PlaybackControls(studio, position, scrub, onScrub = { scrub = it }, onSeek = {
-            studio.stopLoop()
-            scrub?.let { studio.player.seekTo(it.toLong()) }; scrub = null
-        }, preview = preview, onPreview = { showPreview ->
-            if (showPreview) studio.stopLoop()
-            onPreview(showPreview)
-        })
-    }
-
-    if (editingText) CueTextDialog("Edit lyric", lyricText, onValueChange = { lyricText = it },
-        confirmLabel = "Save", onConfirm = {
-            studio.editCueText(studio.selected, lyricText)
-            editingText = false
-        }, onDismiss = { editingText = false })
-    if (insertingText) CueTextDialog("Insert lyric line", lyricText, onValueChange = { lyricText = it },
-        confirmLabel = "Insert", onConfirm = {
-            studio.insertCueAfter(studio.selected, lyricText)
-            insertingText = false
-        }, onDismiss = { insertingText = false })
-    if (confirmDelete) Confirm("Delete this lyric line?", "Other lyrics and their timestamps will stay in place.",
-        "Delete line", { confirmDelete = false; studio.deleteSelectedCue() }, { confirmDelete = false })
-}
-
-@Composable
-private fun CueTextDialog(
+internal fun CueTextDialog(
     title: String,
     value: String,
     onValueChange: (String) -> Unit,
@@ -640,90 +696,7 @@ private fun CueTextDialog(
 }
 
 @Composable
-private fun PlaybackControls(
-    studio: Studio,
-    position: Long,
-    scrub: Float?,
-    onScrub: (Float?) -> Unit,
-    onSeek: () -> Unit,
-    preview: Boolean,
-    onPreview: (Boolean) -> Unit
-) {
-    Column(Modifier.fillMaxWidth().background(Panel).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(timestamp(scrub?.toLong() ?: position), style = MaterialTheme.typography.labelMedium)
-            Text(timestamp(studio.duration), style = MaterialTheme.typography.labelMedium, color = Quiet)
-        }
-        Slider(
-            modifier = Modifier.semantics { contentDescription = "Playback position" },
-            value = scrub ?: position.coerceIn(0, studio.duration).toFloat(),
-            onValueChange = { onScrub(it) },
-            valueRange = 0f..studio.duration.coerceAtLeast(1).toFloat(),
-            enabled = studio.ready,
-            onValueChangeFinished = onSeek
-        )
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween) {
-            if (!preview) {
-                TextButton(onClick = {
-                    studio.changeSpeed(when (studio.speed) { 1f -> .75f; .75f -> .5f; else -> 1f })
-                }) { Text("Speed · ${studio.speed}×", color = Quiet) }
-            }
-            FilledIconButton(
-                onClick = {
-                    if (studio.playing) studio.player.pause() else {
-                        if (studio.player.playbackState == androidx.media3.common.Player.STATE_ENDED) studio.player.seekTo(0)
-                        studio.player.play()
-                    }
-                }, enabled = studio.ready, modifier = Modifier.size(54.dp).semantics {
-                    contentDescription = if (studio.playing) "Pause" else "Play"
-                },
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = Mint, contentColor = Ink)
-            ) { Text(if (studio.playing) "Ⅱ" else "▶", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
-            TextButton(onClick = { onPreview(!preview) }) {
-                Text(if (preview) "Edit lines" else "Preview synced", color = Mint)
-            }
-        }
-    }
-}
-
-@Composable
-private fun SyncDock(studio: Studio, preview: Boolean, busy: Boolean, onExport: () -> Unit) {
-    val haptic = LocalHapticFeedback.current
-    Surface(color = Panel, tonalElevation = 3.dp) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp, vertical = 10.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!preview) {
-                    OutlinedButton(onClick = studio::undo, enabled = studio.canUndo,
-                        modifier = Modifier.height(54.dp), shape = RoundedCornerShape(16.dp)) { Text("Undo") }
-                    Button(
-                        onClick = {
-                            if (studio.playing) {
-                                if (studio.hapticsEnabled) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                studio.mark()
-                            } else {
-                                studio.player.play()
-                            }
-                        },
-                        enabled = studio.ready && studio.selected < studio.cues.size,
-                        modifier = Modifier.weight(1f).height(56.dp), shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Text(if (studio.playing) "Mark line start" else "Play song",
-                            style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-                FilledTonalButton(onClick = onExport, enabled = !busy,
-                    modifier = Modifier.then(if (preview) Modifier.weight(1f) else Modifier)
-                        .height(54.dp), shape = RoundedCornerShape(16.dp)) {
-                    Text(if (busy) "Saving…" else "Save LRC")
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Confirm(title: String, message: String, action: String, confirm: () -> Unit, cancel: () -> Unit) {
+internal fun Confirm(title: String, message: String, action: String, confirm: () -> Unit, cancel: () -> Unit) {
     AlertDialog(
         onDismissRequest = cancel,
         title = { Text(title) },
